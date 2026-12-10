@@ -3,6 +3,10 @@ import { NextResponse, type NextRequest } from "next/server";
 import ExcelJS from "exceljs";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { isObservationAdmin } from "@/lib/permissions";
+import {
+  classroomSize, classroomTaskMeasurement, classroomTaskPercent, isClassroomTaskBehavior,
+  normalizeObservationType, summarizeClassroomTaskCounts,
+} from "@/lib/classroom-task-data";
 
 type ObservationRow = {
   id: string;
@@ -18,6 +22,9 @@ type ObservationRow = {
 };
 
 type ReportBehavior = {
+  id?: string | null;
+  measureType?: string | null;
+  studentCountDataPoints?: unknown;
   label?: string | null;
   type?: string | null;
   category?: "positive" | "challenging" | string | null;
@@ -37,6 +44,7 @@ type VisitReportRow = {
   district?: string | null;
   start_time?: number | string | null;
   total_duration?: number | null;
+  total_students?: number | null;
   behaviors?: ReportBehavior[] | null;
   implementation_status?: string | null;
   notes?: string | null;
@@ -48,6 +56,7 @@ type SupabaseReportsClient = SupabaseClient;
 type OrganizationalReportScope = {
   district: string;
   school?: string;
+  observer?: string;
   dateRangeLabel?: string;
 };
 
@@ -64,6 +73,7 @@ type BehaviorSummaryRow = {
   total: string | number;
   visits: number;
   average: string | number;
+  measurements?: number;
 };
 type BreakdownRow = Record<string, string | number>;
 
@@ -103,7 +113,7 @@ function uniqueCount(values: Array<string | null | undefined>) {
 }
 
 function getVisitType(row: VisitReportRow) {
-  return (row.observation_type || row.type || "").trim().toLowerCase();
+  return normalizeObservationType(row.observation_type) || normalizeObservationType(row.type);
 }
 
 function behaviorValue(behavior: ReportBehavior) {
@@ -263,6 +273,7 @@ function buildOrganizationalReportData(rows: VisitReportRow[], scope: Organizati
     implementationTotals.set(implementation, (implementationTotals.get(implementation) || 0) + 1);
 
     for (const behavior of row.behaviors || []) {
+      if (type === "classroom" && isClassroomTaskBehavior(behavior)) continue;
       const label = (behavior.label || "Unknown behavior").trim();
       const value = behaviorValue(behavior);
       const category = (behavior.category || "uncategorized").trim().toLowerCase();
@@ -281,6 +292,9 @@ function buildOrganizationalReportData(rows: VisitReportRow[], scope: Organizati
     }
   }
 
+  const taskSummaries = summarizeClassroomTaskCounts(rows.map(row => ({
+    type: getVisitType(row), behaviors: row.behaviors,
+  })));
   const summaryRows: SummaryRow[] = [
     { metric: "Report Scope", value: scope.school ? "School" : "District" },
     { metric: "District", value: scope.district },
@@ -294,6 +308,13 @@ function buildOrganizationalReportData(rows: VisitReportRow[], scope: Organizati
     { metric: "Students Observed", value: studentTotals.size },
     { metric: "Positive Behaviors", value: positiveBehaviors },
     { metric: "Challenging Behaviors", value: challengingBehaviors },
+    ...(taskSummaries.length ? [{
+      metric: "Classroom task count method",
+      value: "Average across recorded measurements. A legacy count contributes one untimestamped measurement.",
+    }, {
+      metric: "Classroom task percentage method",
+      value: "Average of sample percentages using the class size recorded with each sample. Omitted if any sample lacks a valid denominator. A legacy single count uses the saved visit class size.",
+    }] : []),
     { metric: scope.school ? "Average Duration" : "Average Observation Duration", value: secondsToDuration(rows.length ? totalDuration / rows.length : 0) },
   ];
 
@@ -312,6 +333,10 @@ function buildOrganizationalReportData(rows: VisitReportRow[], scope: Organizati
           : data.visits ? Number((data.total / data.visits).toFixed(1)) : 0,
       };
     });
+
+  behaviorRows.push(...taskSummaries.map(({ label, category, visits, average, measurements }) => ({
+    behavior: label, category, measure: "Student count", total: "", visits, average, measurements,
+  })));
 
   const implementationRows: BreakdownRow[] = Array.from(implementationTotals.entries())
     .sort((a, b) => a[0].localeCompare(b[0]))
@@ -345,12 +370,32 @@ function buildOrganizationalReportData(rows: VisitReportRow[], scope: Organizati
     .map(([student, count]) => ({ Student: student, Observations: count }));
 
   const observationRows: BreakdownRow[] = [];
+  const taskPointRows: BreakdownRow[] = [];
+  const hasTaskBehaviors = rows.some(row => getVisitType(row) === "classroom"
+    && row.behaviors?.some(isClassroomTaskBehavior));
   for (const row of rows) {
     const type = getVisitType(row);
     const dateValue = dateFromVisit(row);
     const behaviors = row.behaviors?.length ? row.behaviors : [{ label: "", type: "duration", durationSec: row.total_duration || 0 }];
     for (const behavior of behaviors) {
-      const intensity = behaviorIntensitySummary(behavior);
+      const task = type === "classroom" && isClassroomTaskBehavior(behavior)
+        ? classroomTaskMeasurement(behavior, row.total_students) : null;
+      const intensity = task ? { average: "", highest: "" } : behaviorIntensitySummary(behavior);
+      for (const point of task?.points ?? []) {
+        const size = classroomSize(point.classSize);
+        const pointPercent = classroomTaskPercent(point.count, size);
+        taskPointRows.push({
+          "Observation ID": row.id,
+          Classroom: row.subject_name ?? "",
+          School: row.school_name ?? "",
+          District: row.district ?? "",
+          Behavior: behavior.label ?? "",
+          "Recorded At (ISO)": point.timestamp,
+          Students: point.count,
+          "Class Size": size ?? "",
+          "Percent of Class": pointPercent === null ? "" : Number(pointPercent.toFixed(2)),
+        });
+      }
       observationRows.push({
         Date: formatDate(dateValue),
         Student: type === "student" ? row.subject_name ?? "" : "",
@@ -358,13 +403,20 @@ function buildOrganizationalReportData(rows: VisitReportRow[], scope: Organizati
         School: row.school_name ?? "",
         District: row.district ?? "",
         Behavior: behavior.label ?? "",
-        Frequency: behavior.type === "frequency" ? behavior.count ?? 0 : "",
+        Frequency: !task && behavior.type === "frequency" ? behavior.count ?? 0 : "",
         Duration: behavior.type === "duration" ? secondsToDuration(behavior.durationSec || 0) : "",
         "Average Intensity": intensity.average,
         "Highest Intensity": intensity.highest,
         "Implementation Status": row.implementation_status ?? "",
         Notes: row.notes ?? "",
         Recommendations: row.recommendations ?? "",
+        ...(hasTaskBehaviors ? {
+          "Observation ID": task ? row.id : "",
+          "Average Students": task?.average == null ? "" : Number(task.average.toFixed(2)),
+          "Task Measurements": task?.measurements ?? "",
+          "Task Count Source": task ? task.legacy ? "Legacy count" : "Recorded data points" : "",
+          "Percent of Class": task?.averagePercent == null ? "" : Number(task.averagePercent.toFixed(2)),
+        } : {}),
       });
     }
   }
@@ -378,6 +430,8 @@ function buildOrganizationalReportData(rows: VisitReportRow[], scope: Organizati
     teacherRows,
     studentRows,
     observationRows,
+    taskPointRows,
+    hasTaskBehaviors,
   };
 }
 
@@ -398,6 +452,7 @@ async function buildOrganizationalExport(
 
   if (!canManageAllObservations) query = query.eq("created_by", userId);
   if (scope.school) query = query.eq("school_name", scope.school);
+  if (scope.observer) query = query.eq("observer_name", scope.observer);
 
   const { data, error } = await query;
 
@@ -421,6 +476,7 @@ async function buildOrganizationalExport(
         Total: row.total,
         Observations: row.visits,
         Average: row.average,
+        ...(report.hasTaskBehaviors ? { Measurements: row.measurements ?? "" } : {}),
       }))),
       csvTable("Implementation Percentages", report.implementationRows),
       csvTable("Observation Type Breakdown", report.typeRows),
@@ -428,6 +484,7 @@ async function buildOrganizationalExport(
       csvTable("Teacher Totals", report.teacherRows),
       ...(scope.school ? [csvTable("Student Totals", report.studentRows)] : []),
       csvTable("Observations", report.observationRows),
+      ...(report.taskPointRows.length ? [csvTable("Classroom Task Data Points", report.taskPointRows)] : []),
     ].join("\n\n");
 
     return new NextResponse(csv, {
@@ -460,6 +517,7 @@ async function buildOrganizationalExport(
     { header: "Total", key: "total", width: 14 },
     { header: "Observations", key: "visits", width: 14 },
     { header: "Average", key: "average", width: 14 },
+    ...(report.hasTaskBehaviors ? [{ header: "Measurements", key: "measurements", width: 16 }] : []),
   ];
   behaviorSheet.getRow(1).font = { bold: true };
   behaviorSheet.addRows(report.behaviorRows);
@@ -482,6 +540,13 @@ async function buildOrganizationalExport(
   typeSheet.addRows(report.typeRows);
 
   const extraSheets: ExcelJS.Worksheet[] = [];
+  if (report.taskPointRows.length) {
+    const pointsSheet = workbook.addWorksheet("Classroom Task Data Points");
+    pointsSheet.columns = Object.keys(report.taskPointRows[0]).map(header => ({ header, key: header }));
+    pointsSheet.getRow(1).font = { bold: true };
+    pointsSheet.addRows(report.taskPointRows);
+    extraSheets.push(pointsSheet);
+  }
   if (!scope.school) {
     const schoolSheet = workbook.addWorksheet("School Breakdown");
     schoolSheet.columns = [
@@ -531,6 +596,13 @@ async function buildOrganizationalExport(
     { header: "Implementation Status", key: "implementationStatus", width: 22 },
     { header: "Notes", key: "notes", width: 32 },
     { header: "Recommendations", key: "recommendations", width: 32 },
+    ...(report.hasTaskBehaviors ? [
+      { header: "Observation ID", key: "observationId", width: 18 },
+      { header: "Average Students", key: "averageStudents", width: 18 },
+      { header: "Task Measurements", key: "taskMeasurements", width: 18 },
+      { header: "Task Count Source", key: "taskCountSource", width: 22 },
+      { header: "Percent of Class", key: "classPercent", width: 18 },
+    ] : []),
   ];
   observationSheet.getRow(1).font = { bold: true };
   observationSheet.addRows(report.observationRows.map((row) => ({
@@ -547,6 +619,11 @@ async function buildOrganizationalExport(
     implementationStatus: row["Implementation Status"],
     notes: row.Notes,
     recommendations: row.Recommendations,
+    observationId: row["Observation ID"],
+    averageStudents: row["Average Students"],
+    taskMeasurements: row["Task Measurements"],
+    taskCountSource: row["Task Count Source"],
+    classPercent: row["Percent of Class"],
   })));
 
   [summary, behaviorSheet, implementationSheet, typeSheet, ...extraSheets, observationSheet].forEach(addAutoFit);
@@ -571,6 +648,7 @@ export async function GET(req: NextRequest) {
   const teacher = searchParams.get("teacher");
   const school = searchParams.get("school");
   const district = searchParams.get("district");
+  const observer = searchParams.get("observer");
   const format = (searchParams.get("format") || "xlsx").trim().toLowerCase();
   const dateRange = getDateRangeFromParams(searchParams);
   const dateRangeLabel = getDateRangeLabelFromParams(searchParams);
@@ -602,7 +680,7 @@ export async function GET(req: NextRequest) {
     if (district && !student && !teacher) {
       return buildOrganizationalExport(
         supabase,
-        { district, school: school || undefined, dateRangeLabel },
+        { district, school: school || undefined, observer: observer || undefined, dateRangeLabel },
         format,
         dateRange,
         user.id,

@@ -13,6 +13,11 @@ import { DeleteReportDialog, ReportToastMessage, TrashButton, type ReportToast }
 import { OBSERVATION_ACTIVE_EVENT } from "@/components/updates/AppUpdateNotification";
 import { GRADE_OPTIONS } from "@/lib/grades";
 import {
+  classroomSize, classroomTaskDataPoints, classroomTaskMeasurement, classroomTaskPercent,
+  isClassroomTaskBehavior, isValidTaskCount, normalizeObservationType, summarizeClassroomTaskCounts,
+  withClassroomTaskDataPoints, type StudentCountDataPoint,
+} from "@/lib/classroom-task-data";
+import {
   buildIntensityTrendLabel,
   getBehaviorIntensityStats,
   normalizeBehaviorOccurrences,
@@ -33,6 +38,8 @@ type Behavior = {
   custom?: boolean;
   note?: string;
   studentCount?: number;
+  studentCountDataPoints?: StudentCountDataPoint[];
+  legacyStudentCount?: number;
   supportsStudentCount?: boolean;
   supportsDuration?: boolean;
   [key: string]: any;
@@ -426,6 +433,8 @@ type BehaviorSetupSectionProps = {
   activeTimers: MutableRefObject<Record<string, boolean>>;
   elapsed: number;
   totalStudents?: number | null;
+  taskClassroomSize?: number | null;
+  canRecordTaskSamples?: boolean;
 };
 
 function useBehaviorDurationTimer(
@@ -457,6 +466,56 @@ function useBehaviorDurationTimer(
   }, [activeTimers, durationLastTicks, setDurationTimers]);
 }
 
+function ClassroomTaskHistory({ points, onCorrect, onRemove }: {
+  points: StudentCountDataPoint[];
+  onCorrect?: (id: string, count: number) => void;
+  onRemove?: (id: string) => void;
+}) {
+  const [editing, setEditing] = useState<{ id: string; value: string } | null>(null);
+  if (!points.length) return null;
+  const action = "rounded-md border border-slate-600 px-2 py-1 text-sm text-slate-200 hover:bg-slate-700";
+  return (
+    <div className="mt-3 w-full min-w-0">
+      <div className="mb-1 text-xs font-bold text-slate-300">Recorded data points</div>
+      <ol className="space-y-1">
+        {points.map(point => {
+          const size = classroomSize(point.classSize);
+          const percent = classroomTaskPercent(point.count, size);
+          const time = new Date(point.timestamp).toLocaleTimeString([], {
+            hour: "numeric", minute: "2-digit", second: "2-digit",
+          });
+          const correction = editing?.id === point.id ? editing : null;
+          const count = correction?.value.trim() ? Number(correction.value) : NaN;
+          const valid = isValidTaskCount(count, size);
+          return (
+            <li key={point.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-950/60 px-3 py-2 text-sm text-slate-200">
+              <span><time dateTime={point.timestamp}>{time}</time> · {point.count} students{percent !== null && ` (${Math.round(percent)}%)`}</span>
+              {correction && onCorrect ? (
+                <div className="flex flex-wrap items-center gap-2">
+                  <input type="number" min={0} max={size ?? undefined} step={1} inputMode="numeric"
+                    aria-label={`Correct student count at ${time}`} value={correction.value}
+                    onChange={event => setEditing({ id: point.id, value: event.target.value })}
+                    className="w-20 rounded-md border border-slate-600 bg-slate-900 px-2 py-1" />
+                  <button type="button" className={action + " disabled:opacity-50"} disabled={!valid}
+                    onClick={() => { if (valid) { onCorrect(point.id, count); setEditing(null); } }}>Save</button>
+                  <button type="button" className={action} onClick={() => setEditing(null)}>Cancel</button>
+                </div>
+              ) : onCorrect && onRemove && (
+                <div className="flex gap-2">
+                  <button type="button" className={action} aria-label={`Edit data point at ${time}`}
+                    onClick={() => setEditing({ id: point.id, value: String(point.count) })}>Edit</button>
+                  <button type="button" className={action} aria-label={`Remove data point at ${time}`}
+                    onClick={() => onRemove(point.id)}>Remove</button>
+                </div>
+              )}
+            </li>
+          );
+        })}
+      </ol>
+    </div>
+  );
+}
+
 function BehaviorSetupSection({
   behaviors,
   availableLib,
@@ -478,6 +537,8 @@ function BehaviorSetupSection({
   activeTimers,
   elapsed,
   totalStudents,
+  taskClassroomSize,
+  canRecordTaskSamples = false,
 }: BehaviorSetupSectionProps) {
   const [expandedNotes, setExpandedNotes] = useState<Record<string, boolean>>({});
 
@@ -756,6 +817,16 @@ function BehaviorSetupSection({
         const durSec = durationTimers[b.id] || 0;
         const intensityStats = getBehaviorIntensityStats(b);
         const intensityBlocked = Boolean(pendingIntensity) && b.category === "challenging";
+        const capturesTaskSamples = taskClassroomSize !== undefined && isClassroomTaskBehavior(b);
+        const countClassSize = capturesTaskSamples ? taskClassroomSize : totalStudents;
+        const draftCount = b.count || 0;
+        const updateTaskPoints = (update: (points: StudentCountDataPoint[], current: Behavior) => StudentCountDataPoint[]) =>
+          setBehaviors(prev => prev.map(current => {
+            if (current.id !== b.id) return current;
+            const points = current.studentCountDataPoints ?? [];
+            const updated = update(points, current);
+            return points === updated ? current : withClassroomTaskDataPoints(current, updated);
+          }));
         return (
           <div
             key={b.id}
@@ -843,9 +914,9 @@ function BehaviorSetupSection({
                                   ? {
                                       ...bb,
                                       count:
-                                        (bb.count || 0) >= (totalStudents || 99)
+                                        (bb.count || 0) >= (countClassSize || 99)
                                           ? (bb.count || 0)
-                                          : Math.min(totalStudents || 99, (bb.count || 0) + 1),
+                                          : Math.min(countClassSize || 99, (bb.count || 0) + 1),
                                     }
                                   : bb
                               )
@@ -868,17 +939,41 @@ function BehaviorSetupSection({
                         </button>
                       </div>
                     </div>
-                    {totalStudents && (
+                    {countClassSize && (!capturesTaskSamples || draftCount <= countClassSize) && (
                       <div style={{ textAlign: "center" }}>
                         <div style={{ fontSize: 26, fontWeight: 900, color: "#f59e0b", lineHeight: 1 }}>
-                          {Math.round(((b.count || 0) / totalStudents) * 100)}%
+                          {Math.round((draftCount / countClassSize) * 100)}%
                         </div>
-                        <div style={{ fontSize: 10, color: "#64748b" }}>of {totalStudents} students</div>
+                        <div style={{ fontSize: 10, color: "#64748b" }}>of {countClassSize} students</div>
                       </div>
                     )}
-                    {!totalStudents && (
+                    {!countClassSize && (
                       <div style={{ fontSize: 11, color: "#64748b", fontStyle: "italic" }}>
                         Add class size at visit setup for % calculation
+                      </div>
+                    )}
+                    {capturesTaskSamples && (
+                      <div className="w-full">
+                        {canRecordTaskSamples && (
+                          <button type="button" className="rounded-lg bg-sky-300 px-3 py-2 text-sm font-bold text-slate-950 disabled:opacity-50"
+                            disabled={!isValidTaskCount(draftCount, taskClassroomSize)}
+                            onClick={() => {
+                              const id = crypto.randomUUID();
+                              const timestamp = new Date(Date.now()).toISOString();
+                              updateTaskPoints((points, current) => {
+                                const count = current.count ?? 0;
+                                return isValidTaskCount(count, taskClassroomSize)
+                                  ? [...points, { id, timestamp, count, classSize: taskClassroomSize }] : points;
+                              });
+                            }}>Record Data Point</button>
+                        )}
+                        {canRecordTaskSamples && taskClassroomSize !== null && draftCount > taskClassroomSize && (
+                          <p className="mt-1 text-sm text-slate-300">Reduce the count to the class size before recording.</p>
+                        )}
+                        <ClassroomTaskHistory points={classroomTaskDataPoints(b)}
+                          onCorrect={(id, count) => updateTaskPoints(points => points.map(point =>
+                            point.id === id ? { ...point, count } : point))}
+                          onRemove={id => updateTaskPoints(points => points.filter(point => point.id !== id))} />
                       </div>
                     )}
                   </div>
@@ -1370,6 +1465,11 @@ function resetBehaviorForNewVisit(behavior: Behavior): Behavior {
   };
 }
 
+function initializeClassroomTaskSamples(behavior: Behavior, type: Visit["type"]): Behavior {
+  return normalizeObservationType(type) === "classroom" && isClassroomTaskBehavior(behavior)
+    ? { ...behavior, studentCountDataPoints: [] } : behavior;
+}
+
 function appendBehaviorOccurrence(behavior: Behavior, record: BehaviorOccurrence): Behavior {
   const occurrences = normalizeBehaviorOccurrences(behavior);
   return {
@@ -1582,11 +1682,18 @@ function ActiveVisit({
   isSaving?: boolean;
 }) {
   const { previousFeedback } = visit;
+  const isClassroom = normalizeObservationType(visit.type) === "classroom";
+  const canRecordTaskSamples = !isEditing && visit.endTime == null;
   const [totalStudents, setTotalStudents] = useState<number | null>(() =>
-    visit.type === "classroom" ? Math.max(1, Math.floor(visit.totalStudents || 1)) : null
+    isClassroom ? classroomSize(visit.totalStudents) : null
   );
   const [elapsed, setElapsed] = useState(() => Math.max(0, Math.floor(visit.totalDuration || 0)));
-  const [behaviors, setBehaviors] = useState<Behavior[]>(() => normalizeBehaviorList(visit.behaviors));
+  const [behaviors, setBehaviors] = useState<Behavior[]>(() => {
+    const initial = normalizeBehaviorList(visit.behaviors);
+    if (!isClassroom || !canRecordTaskSamples) return initial;
+    return initial.map(behavior => isClassroomTaskBehavior(behavior) && !Array.isArray(behavior.studentCountDataPoints)
+      ? withClassroomTaskDataPoints(behavior, []) : behavior);
+  });
   const [durationTimers, setDurationTimers] = useState<Record<string, number>>(() =>
     Object.fromEntries((visit.behaviors || []).filter((b) => b.type === "duration" || b.supportsDuration).map((b) => [b.id, b.durationSec || 0]))
   );
@@ -1695,7 +1802,7 @@ function ActiveVisit({
   const addBehaviorFromLibrary = (bDef: Behavior) => {
     setBehaviors(prev => prev.some(b => b.id === bDef.id)
       ? prev
-      : [...prev, { ...bDef, count: 0, intensity: null, occurrences: [] }]);
+      : [...prev, initializeClassroomTaskSamples({ ...bDef, count: 0, intensity: null, occurrences: [] }, visit.type)]);
   };
 
   const addCustomBehavior = () => {
@@ -1765,7 +1872,7 @@ function ActiveVisit({
     });
   };
 
-  const libBehaviors = (BEHAVIOR_LIBRARY as Record<string, Behavior[]>)[visit.type] || [];
+  const libBehaviors = (BEHAVIOR_LIBRARY as Record<string, Behavior[]>)[isClassroom ? "classroom" : visit.type] || [];
   const availableLib = libBehaviors.filter(b => !behaviors.find(bb => bb.id === b.id));
 
   return (
@@ -1783,7 +1890,7 @@ function ActiveVisit({
             </div>
             <div style={{ fontSize: 20, fontWeight: 800, color: "#f1f5f9" }}>{visit.subjectName}</div>
             <div style={{ fontSize: 13, color: "#94a3b8", marginTop: 2 }}>
-              {visit.type === "student" ? "Student" : visit.type === "classroom" ? "Classroom" : "FBA"} | {visit.observerName}
+              {visit.type === "student" ? "Student" : isClassroom ? "Classroom" : "FBA"} | {visit.observerName}
             </div>
             {visit.schoolName && (
               <div style={{ fontSize: 12, color: "#64748b", marginTop: 1 }}>School: {visit.schoolName}</div>
@@ -1806,7 +1913,7 @@ function ActiveVisit({
         />
       )}
 
-      {visit.type === "classroom" && (
+      {isClassroom && (
         <div style={{
           background: "#1e293b", borderRadius: 12, padding: 16, marginBottom: 16,
           border: "1px solid #f59e0b55"
@@ -1823,10 +1930,9 @@ function ActiveVisit({
             min="1"
             step="1"
             inputMode="numeric"
-            value={totalStudents ?? 1}
+            value={totalStudents ?? ""}
             onChange={(event) => {
-              const digits = event.target.value.replace(/\D/g, "");
-              setTotalStudents(Math.max(1, Math.floor(Number(digits || "1"))));
+              setTotalStudents(classroomSize(Number(event.target.value)));
             }}
             style={{
               width: "100%", background: "#0f172a", border: "1px solid #f59e0b88",
@@ -1897,7 +2003,9 @@ function ActiveVisit({
         setDurationTimers={setDurationTimers}
         activeTimers={activeTimers}
         elapsed={elapsed}
-        totalStudents={totalStudents}
+        totalStudents={isClassroom ? totalStudents ?? 1 : null}
+        taskClassroomSize={isClassroom ? totalStudents : undefined}
+        canRecordTaskSamples={canRecordTaskSamples}
       />
 
       {/* Notes & Recommendations */}
@@ -2899,8 +3007,9 @@ function VisitCard({ visit, onClick, onEdit }: { visit: Visit; onClick: () => vo
     : visit.implementationStatus === "partially" ? "#facc15"
     : visit.implementationStatus === "not" ? "#f87171" : null;
 
-  const typeLabel = visit.type === "student" ? "Student" : visit.type === "classroom" ? "Classroom" : "FBA";
-  const typeColor = visit.type === "student" ? "#818cf8" : visit.type === "classroom" ? "#f59e0b" : "#34d399";
+  const isClassroom = normalizeObservationType(visit.type) === "classroom";
+  const typeLabel = visit.type === "student" ? "Student" : isClassroom ? "Classroom" : "FBA";
+  const typeColor = visit.type === "student" ? "#818cf8" : isClassroom ? "#f59e0b" : "#34d399";
 
   return (
     <div onClick={onClick} style={{
@@ -2946,14 +3055,17 @@ function VisitCard({ visit, onClick, onEdit }: { visit: Visit; onClick: () => vo
       </div>
       <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 10 }}>
         {(visit.behaviors || []).map(b => {
+          const task = isClassroom && isClassroomTaskBehavior(b) ? classroomTaskMeasurement(b) : null;
           const intensityStats = b.category === "challenging" ? getBehaviorIntensityStats(b) : null;
           return (
           <span key={b.id} style={{
             background: "#0f172a", border: "1px solid #334155", borderRadius: 6,
             padding: "3px 8px", fontSize: 11, color: "#94a3b8"
           }}>
-            {b.label}: {b.type === "frequency" ? `${b.count || 0}x` : fmtDuration(b.durationSec || 0)}
-            {b.category === "challenging" && (
+            {b.label}: {task
+              ? task.average === null ? "No data points" : `${Number(task.average.toFixed(2))} students${task.legacy ? " (legacy count)" : " avg"}`
+              : b.type === "frequency" ? `${b.count || 0}x` : fmtDuration(b.durationSec || 0)}
+            {!task && b.category === "challenging" && (
               <span style={{ color: "#64748b" }}>
                 {" "}• {intensityStats?.averageIntensity != null
                   ? `avg ${intensityStats.averageIntensity.toFixed(1)}`
@@ -3022,6 +3134,20 @@ function VisitDetail({ visit, onClose, onEdit }: { visit: Visit; onClose: () => 
         <div style={{ marginBottom: 16 }}>
           <div style={{ fontSize: 11, color: "#64748b", fontWeight: 700, marginBottom: 10 }}>BEHAVIORS</div>
           {(visit.behaviors || []).map(b => {
+            if (normalizeObservationType(visit.type) === "classroom" && isClassroomTaskBehavior(b)) {
+              const task = classroomTaskMeasurement(b, visit.totalStudents);
+              return (
+                <div key={b.id} className="mb-2 rounded-xl bg-slate-950 p-3">
+                  <div className="text-sm font-bold text-slate-200">{b.label}</div>
+                  <div className="mt-1 text-sm text-slate-300">
+                    {task.average === null ? "No data points recorded" :
+                      `${Number(task.average.toFixed(2))} students${task.legacy ? " (legacy count)" : ` on average · ${task.measurements} data points`}`}
+                    {task.averagePercent !== null && ` · ${Math.round(task.averagePercent)}% of class${task.legacy ? " (saved class size)" : " on average"}`}
+                  </div>
+                  <ClassroomTaskHistory points={task.points} />
+                </div>
+              );
+            }
             const intensityStats = getBehaviorIntensityStats(b);
             return (
               <div key={b.id} style={{
@@ -3335,7 +3461,7 @@ function Reports({
   const [reportToast, setReportToast] = useState<ReportToast>(null);
 
   // FBA observations are excluded from aggregated reports (school/district/teacher trends).
-  const reportableVisits = useMemo(() => visits.filter((v) => v.type !== "fba"), [visits]);
+  const reportableVisits = useMemo(() => visits.filter((v) => normalizeObservationType(v.type) !== "fba"), [visits]);
 
   const districtOptions = useMemo(() => getDistrictOptionsFromVisits(reportableVisits), [reportableVisits]);
   const observerOptions = useMemo(() => getObserverOptionsFromVisits(reportableVisits), [reportableVisits]);
@@ -3368,7 +3494,7 @@ function Reports({
   const organizationalSummaryCards = useMemo(() => {
     if (reportScope !== "district" && reportScope !== "school") return [];
 
-    const teachers = new Set(selectedReportVisits.filter((v) => v.type === "classroom").map((v) => v.subjectName).filter(Boolean));
+    const teachers = new Set(selectedReportVisits.filter((v) => normalizeObservationType(v.type) === "classroom").map((v) => v.subjectName).filter(Boolean));
     const students = new Set(selectedReportVisits.filter((v) => v.type === "student").map((v) => v.subjectName).filter(Boolean));
     const schools = new Set(selectedReportVisits.map((v) => v.schoolName || "").filter(Boolean));
     const averageDuration = selectedReportVisits.length
@@ -3406,14 +3532,17 @@ function Reports({
     let challenging = 0;
 
     for (const visit of selectedReportVisits) {
+      const isClassroom = normalizeObservationType(visit.type) === "classroom";
       if (visit.schoolName) schoolCounts.set(visit.schoolName, (schoolCounts.get(visit.schoolName) || 0) + 1);
-      typeCounts.set(visit.type === "classroom" ? "Classroom" : "Student", (typeCounts.get(visit.type === "classroom" ? "Classroom" : "Student") || 0) + 1);
+      const typeLabel = isClassroom ? "Classroom" : "Student";
+      typeCounts.set(typeLabel, (typeCounts.get(typeLabel) || 0) + 1);
       const implementation = visit.implementationStatus
         ? `${visit.implementationStatus.charAt(0).toUpperCase()}${visit.implementationStatus.slice(1)}`
         : "None";
       implementationCounts.set(implementation, (implementationCounts.get(implementation) || 0) + 1);
 
       for (const behavior of visit.behaviors || []) {
+        if (isClassroom && isClassroomTaskBehavior(behavior)) continue;
         const amount = behavior.type === "duration" ? (behavior.durationSec || 0) : (behavior.count || 0);
         if (behavior.category === "positive") positive += amount;
         if (behavior.category === "challenging") challenging += amount;
@@ -3438,6 +3567,7 @@ function Reports({
         color: d.label === "Fully" ? "#4ade80" : d.label === "Partially" ? "#facc15" : d.label === "Not" ? "#f87171" : "#64748b",
       })),
       frequentBehaviors: toData(behaviorCounts),
+      classroomTaskCounts: summarizeClassroomTaskCounts(selectedReportVisits),
     };
   }, [reportScope, selectedReportVisits]);
 
@@ -3451,6 +3581,7 @@ function Reports({
       const params = new URLSearchParams();
       if ((reportScope === "district" || reportScope === "school") && districtFilter) params.set("district", districtFilter);
       if (reportScope === "school" && schoolFilter) params.set("school", schoolFilter);
+      if (observerFilter !== "all") params.set("observer", observerFilter);
       if (reportDateRange.startDate) params.set("startDate", reportDateRange.startDate);
       if (reportDateRange.endDate) params.set("endDate", reportDateRange.endDate);
       params.set("dateRangeLabel", reportDateRangeLabel);
@@ -3495,7 +3626,7 @@ function Reports({
 
   const subjects = [...new Set(reportableVisits.map(v => v.subjectName))].sort();
   const filtered = reportableVisits.filter(v =>
-    (filter === "all" || v.type === filter) &&
+    (filter === "all" || normalizeObservationType(v.type) === filter) &&
     (selectedSubject === "all" || v.subjectName === selectedSubject) &&
     (observerFilter === "all" || v.observerName === observerFilter)
   ).sort((a, b) => b.startTime - a.startTime);
@@ -3520,8 +3651,10 @@ function Reports({
 
   // Aggregate behavior trends
   const behaviorTrends: Record<string, { total: number; visits: number; type: string }> = {};
+  const classroomTaskTrends = summarizeClassroomTaskCounts(filtered);
   filtered.forEach(v => {
     (v.behaviors || []).forEach(b => {
+      if (normalizeObservationType(v.type) === "classroom" && isClassroomTaskBehavior(b)) return;
       if (!behaviorTrends[b.label]) behaviorTrends[b.label] = { total: 0, visits: 0, type: b.type };
       behaviorTrends[b.label].visits++;
       if (b.type === "frequency") behaviorTrends[b.label].total += (b.count || 0);
@@ -3750,6 +3883,10 @@ function Reports({
           {reportScope === "school" && (
             <ReportBarChart title="Most Frequent Behaviors" data={organizationalChartData.frequentBehaviors} />
           )}
+          {organizationalChartData.classroomTaskCounts.length > 0 && (
+            <ReportBarChart title="Classroom task counts (average per measurement)"
+              data={organizationalChartData.classroomTaskCounts.map(({ label, average }) => ({ label, value: average }))} />
+          )}
         </div>
       )}
 
@@ -3851,6 +3988,19 @@ function Reports({
         </div>
       )}
 
+      {classroomTaskTrends.length > 0 && (
+        <div className="mb-4 rounded-xl bg-slate-800 p-4">
+          <h3 className="text-sm font-bold text-slate-200">Classroom task counts</h3>
+          <p className="mt-1 text-xs text-slate-400">Each data point contributes one measurement. A legacy count also contributes one measurement.</p>
+          {classroomTaskTrends.map(({ label, measurements, average }) => (
+            <div key={label} className="mt-2 flex flex-wrap items-center justify-between gap-2 text-sm text-slate-200">
+              <span>{label} · {measurements} measurements</span>
+              <strong>{average} students on average</strong>
+            </div>
+          ))}
+        </div>
+      )}
+
       {filtered.length > 0 && (
         <div style={{ background: "#1e293b", borderRadius: 12, padding: 16, marginBottom: 16, border: "1px solid #334155" }}>
           <div style={{ fontSize: 12, fontWeight: 700, color: "#64748b", marginBottom: 12 }}>OBSERVATIONS</div>
@@ -3872,7 +4022,7 @@ function Reports({
                 <div>
                   <div style={{ color: "#e2e8f0", fontSize: 13, fontWeight: 800 }}>{visit.subjectName}</div>
                   <div style={{ color: "#64748b", fontSize: 11, marginTop: 2 }}>
-                    {visit.type === "classroom" ? "Classroom" : "Student"} | {visit.schoolName || "No school"} | {dateStr(visit.startTime)}
+                    {normalizeObservationType(visit.type) === "classroom" ? "Classroom" : "Student"} | {visit.schoolName || "No school"} | {dateStr(visit.startTime)}
                   </div>
                 </div>
                 {canDeleteReports && (
@@ -4108,7 +4258,7 @@ function PageInner() {
                 seen.add(b.id);
                 return true;
               })
-              .map((b) => resetBehaviorForNewVisit(b));
+              .map((b) => initializeClassroomTaskSamples(resetBehaviorForNewVisit(b), newVisitForm.type));
           })()
           : [];
 
