@@ -10,6 +10,7 @@ import { pathToFileURL } from "node:url";
 import { jsx, jsxs, Fragment } from "react/jsx-runtime";
 import { renderToStaticMarkup } from "react-dom/server";
 import ts from "typescript";
+import ExcelJS from "exceljs";
 
 // No app imports, environment variables, credentials, or network transports.
 // Execute source handlers with simulated hook state and an in-memory database.
@@ -21,14 +22,14 @@ function functionSource(name) {
   assert(node, `Function ${name} must exist`);
   return node.getText(ast);
 }
-function declaration(name, component) {
+function declaration(name, component, source = ast) {
   const statements = component
-    ? ast.statements.find((item) => ts.isFunctionDeclaration(item) && item.name?.text === component).body.statements
-    : ast.statements;
+    ? source.statements.find((item) => ts.isFunctionDeclaration(item) && item.name?.text === component).body.statements
+    : source.statements;
   const node = statements.find((item) => ts.isVariableStatement(item) &&
-    item.declarationList.declarations.some((entry) => entry.name.getText(ast) === name));
+    item.declarationList.declarations.some((entry) => entry.name.getText(source) === name));
   assert(node, `Declaration ${name} must exist`);
-  return node.getText(ast);
+  return node.getText(source);
 }
 function evaluate(source, globals = {}) {
   const context = { exports: {}, setTimeout, clearTimeout, AbortController,
@@ -41,11 +42,12 @@ function evaluate(source, globals = {}) {
 }
 const intensity = evaluate(fs.readFileSync("src/lib/behavior-intensity.ts", "utf8")).exports;
 const reliability = evaluate(fs.readFileSync("src/lib/reliability.ts", "utf8")).exports;
+const taskData = evaluate(fs.readFileSync("src/lib/classroom-task-data.ts", "utf8")).exports;
 const componentSource = [declaration("BEHAVIOR_LIBRARY"), declaration("INTENSITY_LEVELS"),
   ...["uid", "fmtTime", "fmtDuration", "dateStr", "calcRate", "Badge", "IntensityPicker", "normalizeBehaviorList",
-    "resetBehaviorForNewVisit", "appendBehaviorOccurrence", "setBehaviorOccurrenceIntensity",
-    "useBehaviorDurationTimer", "BehaviorSetupSection", "ActiveVisit", "ActiveFbaVisit"].map(functionSource),
-  "globalThis.api = { BEHAVIOR_LIBRARY, normalizeBehaviorList, resetBehaviorForNewVisit, BehaviorSetupSection, ActiveVisit, ActiveFbaVisit };",
+    "resetBehaviorForNewVisit", "initializeClassroomTaskSamples", "appendBehaviorOccurrence", "setBehaviorOccurrenceIntensity",
+    "useBehaviorDurationTimer", "ClassroomTaskHistory", "BehaviorSetupSection", "ActiveVisit", "ActiveFbaVisit"].map(functionSource),
+  "globalThis.api = { BEHAVIOR_LIBRARY, normalizeBehaviorList, resetBehaviorForNewVisit, initializeClassroomTaskSamples, ClassroomTaskHistory, BehaviorSetupSection, ActiveVisit, ActiveFbaVisit };",
 ].join("\n");
 const json = (value) => JSON.parse(JSON.stringify(value));
 function nodes(tree) {
@@ -71,9 +73,10 @@ function syntheticVisit(workflow, behaviors = []) {
 }
 function trackingHarness(workflow, { visit = syntheticVisit(workflow), editing = false } = {}) {
   let state = [], cursor = 0, tree, completed, effects = [], timerTick, now = 11_000;
+  const historyState = new Map();
   class SyntheticDate extends Date { static now() { return now; } }
   const context = evaluate(componentSource, {
-    ...intensity, Date: SyntheticDate, crypto: { randomUUID },
+    ...intensity, ...taskData, Date: SyntheticDate, crypto: { randomUUID },
     require(name) { assert.equal(name, "react/jsx-runtime"); return { jsx, jsxs, Fragment }; },
     useState(initial) {
       const index = cursor++, owner = state;
@@ -107,6 +110,15 @@ function trackingHarness(workflow, { visit = syntheticVisit(workflow), editing =
     state = []; cursor = 0;
     try { return renderToStaticMarkup(jsx(api.BehaviorSetupSection, section())); } finally { state = previous; }
   }
+  function taskHistory(id) {
+    const card = nodes(shared()).find(node => node.key === id);
+    const history = nodes(card).find(node => node.type === api.ClassroomTaskHistory);
+    assert(history);
+    const previous = state;
+    if (!historyState.has(id)) historyState.set(id, []);
+    state = historyState.get(id); cursor = 0;
+    try { return api.ClassroomTaskHistory(history.props); } finally { state = previous; }
+  }
   function complete() {
     const button = nodes(tree).find((node) => node.type === "button" &&
       /^(Complete Visit|Complete FBA|Save Changes)/.test(content(node)));
@@ -115,7 +127,7 @@ function trackingHarness(workflow, { visit = syntheticVisit(workflow), editing =
     return completed;
   }
   render();
-  return { api, render, section, shared, html, complete, tree: () => tree,
+  return { api, render, section, shared, html, taskHistory, complete, tree: () => tree,
     tickDurations(ms) {
       now += ms;
       const effect = effects.find((item) => item.toString().includes("setDurationTimers"));
@@ -167,7 +179,7 @@ function persistenceHarness(api, { writes = [] } = {}) {
     declaration("editVisit", "PageInner"),
     "globalThis.handlers = { completeVisit, fetchPersistedVisits, startVisit, editVisit };",
   ].join("\n"), {
-    ...reliability, ...api, supabase: client, user: { id: "synthetic-user" }, userId: "synthetic-user",
+    ...reliability, ...taskData, ...api, supabase: client, user: { id: "synthetic-user" }, userId: "synthetic-user",
     canManageAllObservations: false, editingVisitId: null, useCallback: (fn) => fn,
     saveInFlight: { current: false }, pendingWrite: { current: null }, pendingSnapshot: { current: null },
     historyGeneration: { current: 0 }, historyOwner: { current: "synthetic-user" },
@@ -183,6 +195,260 @@ function persistenceHarness(api, { writes = [] } = {}) {
   });
   return { state, requests, rows, context, ...context.handlers };
 }
+
+test("classroom task cards independently record, restore, correct, and remove data points", async () => {
+  const h = trackingHarness("classroom");
+  const on = "cls-on-task", off = "cls-off-task";
+  for (const id of [on, off]) {
+    h.section().onAddBehaviorFromLibrary(h.section().availableLib.find(behavior => behavior.id === id));
+    h.render();
+  }
+  function clickCard(editor, id, label) {
+    const card = nodes(editor.shared()).find(node => node.key === id);
+    const button = nodes(card).find(node => node.type === "button" && content(node) === label);
+    assert(button && !button.props.disabled, `${id} offers ${label}`);
+    button.props.onClick();
+    editor.render();
+  }
+  clickCard(h, on, "+");
+  clickCard(h, on, "Record Data Point");
+  clickCard(h, off, "Record Data Point");
+  h.advance(3000);
+  function editClassSize(editor, value) {
+    const input = nodes(editor.tree()).find(node => node.props.id === "active-total-students");
+    input.props.onChange({ target: { value } }); editor.render();
+  }
+  editClassSize(h, "10");
+  clickCard(h, on, "+");
+  clickCard(h, on, "Record Data Point");
+  clickCard(h, on, "+"); // Adjusting the draft does not change earlier measurements.
+  editClassSize(h, "2");
+  const onCard = nodes(h.shared()).find(node => node.key === on);
+  assert.equal(nodes(onCard).find(node => content(node) === "Record Data Point" && node.type === "button").props.disabled, true);
+  editClassSize(h, "10");
+  const [onBehavior, offBehavior] = json(h.complete().behaviors);
+  const points = onBehavior.studentCountDataPoints;
+  assert.deepEqual(points.map(point => point.count), [1, 2]);
+  assert.deepEqual(points.map(point => point.timestamp), [
+    "1970-01-01T00:00:11.000Z", "1970-01-01T00:00:14.000Z",
+  ]);
+  assert.deepEqual(points.map(point => point.classSize), [20, 10]);
+  assert.equal(onBehavior.count, 3);
+  assert.equal(offBehavior.studentCountDataPoints[0].count, 0);
+  assert.notEqual(offBehavior.studentCountDataPoints[0].id, points[0].id);
+
+  const p = persistenceHarness(h.api);
+  await p.completeVisit(h.complete()); await p.fetchPersistedVisits();
+  const original = p.state.data.visits[0];
+  p.editVisit(original);
+  const edit = trackingHarness("classroom", { visit: p.state.active, editing: true });
+  assert(!nodes(edit.shared()).some(node => node.type === "button" && content(node) === "Record Data Point"));
+  editClassSize(edit, "2");
+  const history = () => nodes(edit.taskHistory(on));
+  const times = history().filter(node => node.type === "time");
+  assert.deepEqual(times.map(node => node.props.dateTime), points.map(point => point.timestamp));
+  assert.match(content(edit.taskHistory(on)), /1 students \(5%\)/);
+  assert.match(content(edit.taskHistory(on)), /2 students \(20%\)/);
+  history().find(node => node.type === "button" && content(node) === "Edit").props.onClick();
+  history().find(node => node.type === "input").props.onChange({ target: { value: "21" } });
+  assert.equal(history().find(node => node.type === "button" && content(node) === "Save").props.disabled, true);
+  history().find(node => node.type === "input").props.onChange({ target: { value: "4" } });
+  history().find(node => node.type === "button" && content(node) === "Save").props.onClick(); edit.render();
+  assert.deepEqual(json(edit.section().behaviors[0].studentCountDataPoints), [{ ...points[0], count: 4 }, points[1]]);
+  history().filter(node => node.type === "button" && content(node) === "Remove")[1].props.onClick(); edit.render();
+
+  p.context.editingVisitId = original.id;
+  await p.completeVisit(edit.complete()); await p.fetchPersistedVisits();
+  const updated = p.state.data.visits[0];
+  assert.deepEqual(json(updated.behaviors[0].studentCountDataPoints), [{ ...points[0], count: 4 }]);
+  assert.equal(updated.behaviors[0].count, 3);
+  assert.equal(updated.totalStudents, 2);
+  assert.equal(taskData.classroomTaskMeasurement(updated.behaviors[0], updated.totalStudents).averagePercent, 20);
+  assert.deepEqual(json(updated.behaviors[1].studentCountDataPoints), offBehavior.studentCountDataPoints);
+  assert.deepEqual(json(original.behaviors[0].studentCountDataPoints), points);
+  p.context.data = p.state.data;
+  p.context.newVisitForm = {
+    type: "classroom", subjectName: updated.subjectName, observerName: updated.observerName,
+    grade: updated.grade, selectedDistrict: updated.district, schoolName: updated.schoolName, totalStudents: "20",
+  };
+  p.startVisit();
+  assert.deepEqual(json(p.state.active.behaviors.map(behavior => [behavior.id, behavior.studentCountDataPoints])),
+    [[on, []], [off, []]]);
+});
+
+test("legacy task counts survive sample removal and completed visits have no live capture", async () => {
+  const initial = trackingHarness("rhs9");
+  const behavior = { ...initial.api.BEHAVIOR_LIBRARY.classroom.find(item => item.id === "cls-on-task"), count: 5 };
+  const visit = { ...syntheticVisit("rhs9", [behavior]), type: "Classroom", totalStudents: 0 };
+  const editor = trackingHarness("rhs9", { visit, editing: true });
+  assert.equal(editor.section().taskClassroomSize, null);
+  assert.equal(editor.complete().totalStudents, null);
+  assert.equal(editor.complete().behaviors[0].count, 5);
+  assert.equal(editor.complete().behaviors[0].studentCountDataPoints, undefined);
+  assert.equal(taskData.classroomTaskMeasurement(behavior).average, 5);
+  const canCapture = (instance) => nodes(instance.shared()).find(node => node.type === "button" && content(node) === "Record Data Point");
+  assert(!canCapture(editor));
+  assert(!canCapture(trackingHarness("rhs9", { visit: { ...visit, endTime: 6000 } })));
+  const live = trackingHarness("rhs9", { visit });
+  nodes(live.shared()).find(node => node.type === "button" && content(node) === "+").props.onClick(); live.render();
+  canCapture(live).props.onClick(); live.render();
+  assert.match(content(live.taskHistory(behavior.id)), /6 students/);
+  assert.doesNotMatch(content(live.taskHistory(behavior.id)), /%/);
+  assert.equal(live.section().behaviors[0].studentCountDataPoints[0].classSize, null);
+  assert.equal(taskData.classroomTaskMeasurement(live.section().behaviors[0]).measurements, 1);
+  const remove = nodes(live.taskHistory(behavior.id)).find(node => node.type === "button" && content(node) === "Remove");
+  remove.props.onClick(); live.render();
+  const p = persistenceHarness(live.api);
+  await p.completeVisit(live.complete()); await p.fetchPersistedVisits();
+  const restored = p.state.data.visits[0].behaviors[0];
+  assert.deepEqual(json(restored.studentCountDataPoints), []);
+  assert.equal(restored.legacyStudentCount, 5);
+  assert.equal(restored.count, 6);
+  assert.equal(taskData.classroomTaskMeasurement(restored).average, 5);
+  assert.equal(taskData.classroomTaskMeasurement({ ...behavior, studentCountDataPoints: [] }).average, null);
+  for (const workflow of ["student", "fba"]) {
+    const other = trackingHarness(workflow, { visit: syntheticVisit(workflow, [behavior]) });
+    assert(!nodes(other.shared()).some(node => node.type === "button" && content(node) === "Record Data Point"));
+  }
+});
+
+test("classroom reports use each sample's denominator and recognize classroom type casing", async () => {
+  const source = fs.readFileSync("src/app/api/reports/route.ts", "utf8");
+  const { report, exportReport } = evaluate(source + "\nglobalThis.report = buildOrganizationalReportData; globalThis.exportReport = buildOrganizationalExport;", {
+    Buffer,
+    require(name) {
+      if (name === "exceljs") return { default: ExcelJS };
+      if (name === "next/server") return { NextResponse: Response };
+      if (name === "@/lib/classroom-task-data") return taskData;
+      return {};
+    },
+  });
+  const on = { id: "cls-on-task", type: "frequency", measureType: "student-count", label: "On-Task", category: "positive" };
+  const off = { ...on, label: "Off-Task", id: "cls-off-task", category: "challenging" };
+  const earlier = { id: "sample-first", timestamp: "2026-01-01T10:00:00.000Z", count: 0, classSize: 5 };
+  const later = { id: "sample-second", timestamp: "2026-01-01T10:01:00.000Z", count: 6, classSize: 15 };
+  const rows = [
+    { id: "synthetic-sampled", type: "Classroom", total_students: 2, behaviors: [
+      { ...on, count: 9, studentCountDataPoints: [later, earlier] },
+      { id: "praise", label: "Praise", type: "frequency", category: "positive", count: 2 },
+    ] },
+    { id: "synthetic-legacy", type: "classroom", total_students: 12, behaviors: [{ ...on, count: 9 }] },
+    { id: "synthetic-empty", type: "classroom", total_students: 0, behaviors: [{ ...on, count: 7, studentCountDataPoints: [] }] },
+    { id: "synthetic-missing-size", type: "classroom", total_students: 10, behaviors: [
+      { ...off, studentCountDataPoints: [{ id: earlier.id, timestamp: earlier.timestamp, count: 3 }] },
+    ] },
+  ];
+  const scope = { district: "Synthetic district" };
+  const result = report(rows, scope);
+  const summary = result.behaviorRows.find(row => row.behavior === "On-Task");
+  assert.deepEqual(json(summary), { behavior: "On-Task", category: "positive",
+    measure: "Student count", total: "", visits: 2, average: 5, measurements: 3 });
+  assert.equal(result.summaryRows.find(row => row.metric === "Positive Behaviors").value, 2);
+  assert.equal(result.summaryRows.find(row => row.metric === "Challenging Behaviors").value, 0);
+  assert.equal(taskData.summarizeClassroomTaskCounts([{ type: "Classroom", behaviors: [on, {
+    ...off, studentCountDataPoints: [earlier],
+  }] }])[0].average, 0);
+  const taskRows = result.observationRows.filter(row => row.Behavior === "On-Task");
+  assert.deepEqual(json(taskRows.map(row => [row.Frequency, row["Average Students"], row["Percent of Class"], row["Task Count Source"]])), [
+    ["", 3, 20, "Recorded data points"], ["", 9, 75, "Legacy count"], ["", "", "", "Recorded data points"],
+  ]);
+  assert.deepEqual(json(result.taskPointRows.map(row => [row["Recorded At (ISO)"], row.Students, row["Percent of Class"]])), [
+    [earlier.timestamp, 0, 0], [later.timestamp, 6, 40], [earlier.timestamp, 3, ""],
+  ]);
+  assert.equal(taskData.classroomTaskMeasurement({ ...on, studentCountDataPoints: [earlier, {
+    id: later.id, timestamp: later.timestamp, count: 6,
+  }] }, 20).averagePercent, null, "A sample without a denominator prevents reporting a visit percentage");
+  assert.equal(taskData.classroomTaskMeasurement({ ...on, studentCountDataPoints: [
+    earlier, { ...later, classSize: 5 },
+  ] }, 20).averagePercent, null, "An out-of-range historical sample cannot produce a misleading average percentage");
+
+  const query = {
+    select() { return this; }, eq() { return this; }, order() { return this; }, limit() { return this; },
+    then(resolve) { resolve({ data: rows, error: null }); },
+  };
+  const client = { from() { return query; } };
+  const csv = await (await exportReport(client, scope, "csv", {}, "synthetic-user", false)).text();
+  assert.match(csv, /On-Task,positive,Student count,,2,5,3/);
+  assert.match(csv, /Classroom Task Data Points[\s\S]*2026-01-01T10:01:00\.000Z,6,15,40/);
+  const workbook = new ExcelJS.Workbook();
+  const xlsx = await exportReport(client, scope, "xlsx", {}, "synthetic-user", false);
+  await workbook.xlsx.load(await xlsx.arrayBuffer());
+  const sheet = workbook.getWorksheet("Classroom Task Data Points");
+  assert.equal(sheet.rowCount, 4);
+  assert.equal(sheet.getCell("F3").value, later.timestamp);
+  assert.equal(sheet.getCell("G3").value, 6);
+});
+
+test("both report previews send the selected observer and downloads retain ownership scope", async () => {
+  const observer = "Synthetic Observer + &";
+  const district = "Synthetic district";
+  const owner = "synthetic-user";
+  const otherObserver = "Other observer";
+  const rows = [
+    { id: "included", type: "Classroom", district, observer_name: observer, created_by: owner },
+    { id: "other-observer", type: "classroom", district, observer_name: otherObserver, created_by: owner },
+    { id: "other-owner", type: "classroom", district, observer_name: observer, created_by: "other-owner" },
+  ].map((row, index) => ({ ...row, behaviors: [{
+    id: "cls-on-task", label: "On-Task", type: "frequency", measureType: "student-count", count: (index + 1) * 4,
+  }] }));
+  const requests = [];
+  const standalone = ts.createSourceFile("reports.tsx", fs.readFileSync("src/app/reports/page.tsx", "utf8"),
+    ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const clients = [
+    [declaration("downloadReport", "Reports"), "downloadReport", { districtFilter: district, observerFilter: observer }, "observerFilter"],
+    [declaration("downloadExcel", "ReportsPage", standalone), "downloadExcel", { district, observer }, "observer"],
+  ];
+  for (const [source, handler, filters, observerKey] of clients) {
+    const context = evaluate(source + `\nglobalThis.download = ${handler};`, {
+      ...filters, reportScope: "district", reportDateRange: {}, reportDateRangeLabel: "Synthetic dates", URLSearchParams,
+      setDownloading() {}, setError() {}, setReportError() {},
+      supabase: { auth: { getSession: async () => ({ data: { session: { access_token: "synthetic-token" } } }) } },
+      async fetch(url, options) {
+        assert.equal(options.headers.Authorization, "Bearer synthetic-token");
+        requests.push(new URL(url, "http://local.test"));
+        return { ok: false, status: 400 }; // The request is enough to verify query parameters.
+      },
+    });
+    await context.download("csv");
+    assert.equal(requests.at(-1).searchParams.get("observer"), observer);
+    context[observerKey] = "all";
+    await context.download("csv");
+    assert.equal(requests.at(-1).searchParams.has("observer"), false);
+  }
+
+  const filters = [];
+  const supabase = {
+    auth: { getUser: async () => ({ data: { user: { id: owner } } }) },
+    from(table) {
+      assert.equal(table, "visits");
+      let selected = rows;
+      return {
+        select() { return this; }, order() { return this; }, limit() { return this; },
+        eq(key, value) { filters.push([key, value]); selected = selected.filter(row => row[key] === value); return this; },
+        then(resolve) { resolve({ data: selected, error: null }); },
+      };
+    },
+  };
+  const { exports: { GET } } = evaluate(fs.readFileSync("src/app/api/reports/route.ts", "utf8"), {
+    URL, process: { env: { NEXT_PUBLIC_SUPABASE_URL: "http://local.test", NEXT_PUBLIC_SUPABASE_ANON_KEY: "synthetic" } },
+    require(name) {
+      if (name === "next/server") return { NextResponse: Response };
+      if (name === "@supabase/supabase-js") return { createClient: () => supabase };
+      if (name === "@/lib/classroom-task-data") return taskData;
+      if (name === "@/lib/permissions") return { isObservationAdmin: () => false };
+      return {};
+    },
+  });
+  const headers = new Headers({ Authorization: "Bearer synthetic-token" });
+  const selected = await GET({ url: requests[0].href, headers });
+  assert.equal(selected.status, 200);
+  assert.deepEqual(filters, [["district", district], ["created_by", owner], ["observer_name", observer]]);
+  assert.match(await selected.text(), /On-Task,positive,Student count,,1,4,1/);
+  filters.length = 0;
+  const all = await GET({ url: requests[1].href, headers });
+  assert(!filters.some(([key]) => key === "observer_name"));
+  assert.match(await all.text(), /On-Task,positive,Student count,,2,6,2/);
+});
 
 for (const workflow of workflows) {
   for (const count of [1, 2, 3, 4, 6, 10]) {

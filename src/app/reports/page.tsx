@@ -7,10 +7,12 @@ import { supabase } from "@/lib/supabase";
 import { isObservationAdmin } from "@/lib/permissions";
 import { useAuth } from "@/components/auth/AuthProvider";
 import { DeleteReportDialog, ReportToastMessage, TrashButton, type ReportToast } from "@/components/reports/DeleteReportControls";
+import { isClassroomTaskBehavior, normalizeObservationType, summarizeClassroomTaskCounts } from "@/lib/classroom-task-data";
 
 type VisitRow = {
   id: string;
   type: string | null;
+  observation_type?: string | null;
   subject_name: string | null;
   observer_name?: string | null;
   school_name: string | null;
@@ -22,6 +24,9 @@ type VisitRow = {
 };
 
 type ReportBehavior = {
+  id?: string | null;
+  measureType?: string | null;
+  studentCountDataPoints?: unknown;
   label?: string | null;
   type?: string | null;
   category?: string | null;
@@ -218,7 +223,7 @@ async function loadVisitsForDistrict(district: string, userId: string, canManage
 
   let query = supabase
     .from("visits")
-    .select("id, type, subject_name, observer_name, school_name, district, start_time, total_duration, implementation_status, behaviors")
+    .select("id, type, observation_type, subject_name, observer_name, school_name, district, start_time, total_duration, implementation_status, behaviors")
     .eq("district", district)
     .order("start_time", { ascending: false })
     .limit(5000);
@@ -228,10 +233,9 @@ async function loadVisitsForDistrict(district: string, userId: string, canManage
   const { data, error } = await query;
 
   if (error) throw error;
-  return ((data || []) as VisitRow[]).filter((row) => {
-    const type = (row.type || "").toLowerCase();
-    return type === "student" || type === "classroom";
-  });
+  return ((data || []) as VisitRow[]).map(row => ({
+    ...row, type: normalizeObservationType(row.observation_type) || normalizeObservationType(row.type),
+  })).filter(row => row.type === "student" || row.type === "classroom");
 }
 
 function formatDuration(seconds: number) {
@@ -456,7 +460,7 @@ export default function ReportsPage() {
     let challenging = 0;
 
     for (const visit of selectedReportVisits) {
-      const type = (visit.type || "").toLowerCase();
+      const type = normalizeObservationType(visit.type);
       if (visit.school_name) schoolCounts.set(visit.school_name, (schoolCounts.get(visit.school_name) || 0) + 1);
       typeCounts.set(type === "classroom" ? "Classroom" : "Student", (typeCounts.get(type === "classroom" ? "Classroom" : "Student") || 0) + 1);
       const rawStatus = (visit.implementation_status || "none").trim().toLowerCase();
@@ -464,6 +468,7 @@ export default function ReportsPage() {
       implementationCounts.set(status, (implementationCounts.get(status) || 0) + 1);
 
       for (const behavior of visit.behaviors || []) {
+        if (type === "classroom" && isClassroomTaskBehavior(behavior)) continue;
         const amount = behavior.type === "duration" ? (behavior.durationSec || 0) : (behavior.count || 0);
         const category = (behavior.category || "").toLowerCase();
         if (category === "positive") positive += amount;
@@ -490,6 +495,7 @@ export default function ReportsPage() {
         color: d.label === "Fully" ? "#4ade80" : d.label === "Partially" ? "#facc15" : d.label === "Not" ? "#f87171" : "#64748b",
       })),
       frequentBehaviors: toData(behaviorCounts),
+      classroomTaskCounts: summarizeClassroomTaskCounts(selectedReportVisits),
     };
   }, [reportScope, selectedReportVisits]);
 
@@ -504,6 +510,7 @@ export default function ReportsPage() {
       const params = new URLSearchParams();
       if ((reportScope === "district" || reportScope === "school") && district) params.set("district", district);
       if (reportScope === "school" && school) params.set("school", school);
+      if (observer !== "all") params.set("observer", observer);
       if (reportDateRange.startDate) params.set("startDate", reportDateRange.startDate);
       if (reportDateRange.endDate) params.set("endDate", reportDateRange.endDate);
       params.set("dateRangeLabel", reportDateRangeLabel);
@@ -775,6 +782,10 @@ export default function ReportsPage() {
             <ReportBarChart title="Implementation Status" data={chartData.implementationStatus} />
             {reportScope === "school" && (
               <ReportBarChart title="Most Frequent Behaviors" data={chartData.frequentBehaviors} />
+            )}
+            {chartData.classroomTaskCounts.length > 0 && (
+              <ReportBarChart title="Classroom task counts (average per measurement)"
+                data={chartData.classroomTaskCounts.map(({ label, average }) => ({ label, value: average }))} />
             )}
           </div>
         )}
