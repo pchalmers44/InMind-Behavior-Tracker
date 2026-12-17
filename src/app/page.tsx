@@ -3001,6 +3001,20 @@ function ActiveFbaVisit({
   );
 }
 
+// Frequency, duration and student count can be recorded independently.
+function AdditionalMeasurements({ behavior }: { behavior: Behavior }) {
+  if (behavior.type !== "frequency" || behavior.measureType === "student-count") return null;
+  const { durationSec = 0, studentCount = 0 } = behavior;
+  const values = [];
+  if (durationSec > 0) values.push(`Duration: ${fmtDuration(durationSec)}`);
+  if (studentCount > 0) values.push(`Students: ${studentCount}`);
+  return values.length ? (
+    <span style={{ display: "block", color: "#e2e8f0", fontWeight: 600 }}>
+      {values.join(" · ")}
+    </span>
+  ) : null;
+}
+
 // --- Visit Summary Card ---
 function VisitCard({ visit, onClick, onEdit }: { visit: Visit; onClick: () => void; onEdit: () => void }) {
   const implColor = visit.implementationStatus === "fully" ? "#4ade80"
@@ -3072,6 +3086,7 @@ function VisitCard({ visit, onClick, onEdit }: { visit: Visit; onClick: () => vo
                   : "no intensity"}
               </span>
             )}
+            {!task && <AdditionalMeasurements behavior={b} />}
           </span>
           );
         })}
@@ -3168,6 +3183,7 @@ function VisitDetail({ visit, onClose, onEdit }: { visit: Visit; onClose: () => 
                       ? (b.measureType === "student-count" ? `${b.count || 0} students` : `${b.count || 0} occurrences`)
                       : fmtDuration(b.durationSec || 0)}
                   </div>
+                  <AdditionalMeasurements behavior={b} />
                   <div style={{ fontSize: 12, color: "#64748b" }}>
                     {b.type === "frequency"
                       ? (b.measureType === "student-count" && visit.totalStudents

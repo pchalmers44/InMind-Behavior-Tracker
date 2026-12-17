@@ -196,6 +196,39 @@ function persistenceHarness(api, { writes = [] } = {}) {
   return { state, requests, rows, context, ...context.handlers };
 }
 
+test("History and View show saved Noncompliance duration and student counts independently of frequency", () => {
+  const ui = evaluate([
+    declaration("BEHAVIOR_LIBRARY"),
+    ...["VisitCard", "VisitDetail", "Badge", "dateStr", "timeStr", "fmtDuration", "calcRate",
+      "normalizeBehaviorList", "ClassroomTaskHistory", "AdditionalMeasurements"].map(functionSource),
+    "globalThis.library = BEHAVIOR_LIBRARY;",
+  ].join("\n"), { ...taskData, ...intensity, require: () => ({ jsx, jsxs, Fragment }) });
+
+  for (const [type, id, count, durationSec, studentCount] of [
+    ["student", "cls-noncompliance", 0, 75, 0],
+    ["classroom", "cls-noncompliance", 0, 0, 4],
+    ["classroom", "cls-following-directions", 2, 75, 4],
+    ["classroom", "cls-smooth-transitions", 2, 75, 4],
+    ["student", "disruption", 2, 0, 0],
+  ]) {
+    const behavior = ui.library[type].find(item => item.id === id);
+    assert.ok(behavior);
+    const saved = { ...behavior, count, durationSec, studentCount };
+    const visit = syntheticVisit(type, ui.normalizeBehaviorList([saved]));
+    visit.totalDuration = 300;
+    const before = json(visit);
+    for (const render of [ui.VisitDetail, ui.VisitCard]) {
+      const html = renderToStaticMarkup(render({ visit }));
+      assert.ok(html.includes(behavior.label));
+      assert.ok(html.includes(render === ui.VisitDetail ? `${count} occurrences` : `${count}x`));
+      assert.equal(html.includes("Duration: 1m 15s"), durationSec > 0, `${type} ${id} duration`);
+      assert.equal(html.includes("Students: 4"), studentCount > 0, `${type} ${id} students`);
+      assert.doesNotMatch(html, /Duration: 0s|Students: 0/);
+    }
+    assert.deepEqual(json(visit), before);
+  }
+});
+
 test("classroom task cards independently record, restore, correct, and remove data points", async () => {
   const h = trackingHarness("classroom");
   const on = "cls-on-task", off = "cls-off-task";
