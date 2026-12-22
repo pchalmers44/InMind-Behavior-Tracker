@@ -63,6 +63,8 @@ function canonical(value: unknown): unknown {
 export function matchesWrite(row: unknown, write: PendingVisitWrite) {
   if (!row || typeof row !== "object" || Array.isArray(row)) return false;
   const saved = row as Record<string, unknown>;
+  // Inserts always belong to the submitter. Admin edits can target another owner.
+  if (!write.editing && saved.created_by !== write.userId) return false;
   return Object.prototype.hasOwnProperty.call(saved, "id") && saved.id === write.id && Object.entries(write.payload).every(([key, value]) => {
     // visits_set_updated_at replaces the client timestamp with database now().
     // It is bookkeeping, not submitted observation information.
@@ -75,12 +77,15 @@ export function matchesWrite(row: unknown, write: PendingVisitWrite) {
 export async function reconcileVisit(client: SupabaseClient, write: PendingVisitWrite, admin: boolean) {
   const controller = new AbortController();
   let query = client.from("visits").select("*").eq("id", write.id);
-  if (!admin) query = query.eq("created_by", write.userId);
+  if (!admin || !write.editing) query = query.eq("created_by", write.userId);
   const result = await withDeadline(query.abortSignal(controller.signal), () => controller.abort());
   if (result.error) throw Object.assign(new Error("Verification unavailable"), {
     code: result.error.code, status: result.status,
   });
-  return result.data?.length === 1 && matchesWrite(result.data[0], write);
+  if (result.data?.length === 1 && matchesWrite(result.data[0], write)) return true;
+  // Distinguish a missing/invisible row from a content conflict without logging any values.
+  logDiagnostic(result.data?.length === 0 ? "visit-verify-no-row" : "visit-verify-mismatch", { status: result.status });
+  return false;
 }
 
 export async function writeVisit(client: SupabaseClient, write: PendingVisitWrite, admin: boolean) {

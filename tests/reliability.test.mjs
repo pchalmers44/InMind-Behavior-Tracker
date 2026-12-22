@@ -141,6 +141,85 @@ test("ambiguous INSERT/UPDATE reconcile the entire submitted payload", async () 
   }
 });
 
+test("confirmed insert closes the editor once without a verification request", async () => {
+  const h = harness();
+  await h.save(synthetic());
+  assert.deepEqual(h.requests.map(r => r.method), ["insert"]);
+  assert.equal(h.state.active, null);
+  assert.equal(h.state.unconfirmed, false);
+  assert.equal(h.state.data.visits.length, 1);
+});
+
+test("lost response or deadline after commit triggers a read, never a second write", async () => {
+  for (const editing of [false, true]) {
+    for (const name of ["TimeoutError", "TypeError"]) {
+      let stored;
+      const h = harness({ editing, writes: [request => {
+        stored = { id: "synthetic-id", ...request.payload };
+        return Object.assign(new Error("synthetic interruption"), { name });
+      }], reads: [() => ({ status: 200, error: null, data: [stored] })] });
+      await h.save(synthetic("fba"));
+      assert.deepEqual(h.requests.map(r => r.method), [editing ? "update" : "insert", "read"]);
+      assert.deepEqual(h.requests[1].filters, [["id", "synthetic-id"], ["created_by", "synthetic-user"]]);
+      assert.equal(h.state.active, null);
+      assert.equal(h.state.data.visits.length, 1);
+      assert.equal(h.context.pendingWrite.current, null);
+    }
+  }
+});
+
+test("rejected insert stays editable and only an explicit retry submits the same ID", async () => {
+  const h = harness({ writes: [{ status: 400, error: { code: "23514" }, data: null }] });
+  const visit = synthetic();
+  await h.save(visit);
+  assert.deepEqual(h.requests.map(r => r.method), ["insert"]);
+  assert.equal(h.state.unconfirmed, false);
+  assert.ok(h.state.active);
+  assert.equal(h.context.pendingWrite.current, null);
+  await h.save(visit);
+  assert.deepEqual(h.requests.map(r => r.payload.id), [visit.id, visit.id]);
+  assert.equal(h.state.data.visits.length, 1);
+});
+
+test("denied confirmation and invisible row preserve the snapshot until a read confirms it", async () => {
+  for (const editing of [false, true]) {
+    let stored;
+    const h = harness({ editing, writes: [request => {
+      stored = { id: "synthetic-id", ...request.payload };
+      return { status: 503, error: {}, data: null };
+    }], reads: [
+      { status: 403, error: { code: "42501" }, data: null },
+      { status: 200, error: null, data: [] },
+      () => ({ status: 200, error: null, data: [stored] }),
+    ] });
+    await h.save(synthetic());
+    const snapshot = h.context.pendingSnapshot.current;
+    assert.ok(snapshot);
+    await h.save(snapshot);
+    assert.equal(h.state.unconfirmed, true);
+    assert.equal(h.context.pendingSnapshot.current, snapshot);
+    assert.equal(h.state.data.visits.length, 0);
+    await h.save(snapshot);
+    assert.equal(h.state.unconfirmed, false);
+    assert.equal(h.state.data.visits.length, 1);
+    assert.deepEqual(h.requests.map(r => r.method), [editing ? "update" : "insert", "read", "read", "read"]);
+  }
+});
+
+test("duplicate ID cannot confirm a different owner's insert even for an admin", async () => {
+  let other;
+  const h = harness({ writes: [request => {
+    other = { ...request.payload, created_by: "other-synthetic-user" };
+    return { status: 409, error: { code: "23505" }, data: null };
+  }], reads: [() => ({ status: 200, error: null, data: [other] })] });
+  h.context.canManageAllObservations = true;
+  await h.save(synthetic());
+  assert.equal(h.state.unconfirmed, true);
+  assert.equal(h.state.data.visits.length, 0);
+  assert.deepEqual(h.requests.map(r => r.method), ["insert", "read"]);
+  assert.deepEqual(h.requests[1].filters, [["id", "synthetic-id"], ["created_by", "synthetic-user"]]);
+});
+
 test("unknown outcomes retain snapshot and ID; recovery only reads, never blindly retries", async () => {
   for (const editing of [false, true]) {
     const h = harness({ editing, writes: [new TypeError("synthetic interruption")] });

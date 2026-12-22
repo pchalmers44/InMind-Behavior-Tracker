@@ -4384,8 +4384,12 @@ function PageInner() {
         // Keep the exact snapshot: a lost response can still mean a committed write.
         pendingWrite.current = write;
         pendingSnapshot.current = completedWithTimestamp;
-        const result = await writeVisit(supabase, write, canManageAllObservations);
-        if (result.error && !ambiguousWrite(result.status, result.error.code)) {
+        // A rejected request (including our deadline) may have committed. Only read back.
+        const result = await writeVisit(supabase, write, canManageAllObservations).catch((error) => {
+          logDiagnostic("visit-write-unconfirmed", error);
+          return null;
+        });
+        if (result?.error && !ambiguousWrite(result.status, result.error.code)) {
           pendingWrite.current = null;
           pendingSnapshot.current = null;
           logDiagnostic("visit-write", { code: result.error.code, status: result.status });
@@ -4396,8 +4400,8 @@ function PageInner() {
               : "The database rejected the save. Your observation remains in this tab. Retry or contact support if this continues." });
           return;
         }
-        if (result.error) logDiagnostic("visit-write-unconfirmed", { code: result.error.code, status: result.status });
-        const confirmed = !result.error && result.data?.length === 1 && matchesWrite(result.data[0], write);
+        if (result?.error) logDiagnostic("visit-write-unconfirmed", { code: result.error.code, status: result.status });
+        const confirmed = result && !result.error && result.data?.length === 1 && matchesWrite(result.data[0], write);
         if (!confirmed && !await reconcileVisit(supabase, write, canManageAllObservations)) {
           throw new Error("Save cannot yet be confirmed");
         }
@@ -4569,7 +4573,7 @@ function PageInner() {
         {/* Active visit */}
         {screen === "active" && activeVisit && (
           <>
-          {saveUnconfirmed && <p role="status">Save outcome unconfirmed. Your submitted observation is preserved. Use Check save status to verify it.</p>}
+          {saveUnconfirmed && <p role="status">Save unconfirmed. It may already be saved. Keep this tab open and do not refresh or recreate the observation. Check save status only reads the saved record.</p>}
           <fieldset key={activeVisit.id} disabled={isSaving || saveUnconfirmed} aria-busy={isSaving} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
           {activeVisit.type === "fba" ? (
             <ActiveFbaVisit visit={activeVisit} onComplete={completeVisit} isEditing={editingVisitId === activeVisit.id} isSaving={isSaving} />
@@ -4582,7 +4586,7 @@ function PageInner() {
             />
           )}
           </fieldset>
-          {isSaving && <p role="status">Saving... Please keep this tab open.</p>}
+          {isSaving && <p role="status">{saveUnconfirmed ? "Checking save status..." : "Saving..."} Please keep this tab open.</p>}
           {saveUnconfirmed && <button type="button" disabled={isSaving} onClick={() => pendingSnapshot.current && void completeVisit(pendingSnapshot.current)}>Check save status</button>}
           </>
         )}
