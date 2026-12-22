@@ -598,7 +598,7 @@ for (const workflow of workflows) {
     assert.equal(draft.implementationStatus, workflow === "fba" ? undefined : "fully");
     assert.equal(draft.totalDuration, undefined);
     assert.equal(draft.endTime, undefined);
-    assert.equal(draft.behaviors.length, workflow === "fba" ? 0 : 10);
+    assert.equal(draft.behaviors.length, 10);
     if (workflow === "fba") assert.equal(draft.previousFeedback, undefined);
     else assert.deepEqual(json(draft.previousFeedback), { recommendations: previous.recommendations, observedAt: previous.endTime });
     assert.equal("prevVisit" in draft, false);
@@ -624,7 +624,7 @@ for (const workflow of workflows) {
       assert.match(content(next.tree()), /FOLLOW-UP: Recommendations from/);
     }
     next.section().onAddBehaviorFromLibrary(next.section().availableLib[0]); next.render();
-    assert.equal(next.section().behaviors.length, workflow === "fba" ? 1 : 11,
+    assert.equal(next.section().behaviors.length, 11,
       "Subsequent observations still permit additional behaviors");
     const completed = next.complete();
     if (workflow === "fba") {
@@ -775,6 +775,49 @@ for (const workflow of ["student", "classroom", "rhs9"]) {
     assert.equal(p.state.active, null, "Existing subsequent-visit implementation requirement remains enforced");
   });
 }
+
+test("FBA follow-up restores only the latest matching selection and allows removal and addition", async () => {
+  const h = trackingHarness("fba"), p = persistenceHarness(h.api);
+  const base = syntheticVisit("fba");
+  const library = h.api.BEHAVIOR_LIBRARY;
+  const task = library.classroom.find(b => b.id === "cls-on-task");
+  const custom = { id: "custom", custom: true, label: "Synthetic", type: "duration", durationSec: 42 };
+  const row = { created_by: "synthetic-user", subject_name: base.subjectName, school_name: base.schoolName,
+    district: base.district, observation_type: "fba", start_time: 3000, behaviors: [library.student[0]] };
+  p.rows.set("older", { ...row, start_time: 1000 });
+  p.rows.set("latest", { ...row, start_time: 2000, behaviors: [task, custom, task] });
+  p.rows.set("student", { ...row, observation_type: "student" });
+  p.rows.set("other-school", { ...row, school_name: "Another school" });
+  p.rows.set("other-district", { ...row, district: "Another district" });
+  p.rows.set("other-student", { ...row, subject_name: "Another student" });
+  p.rows.set("other-employee", { ...row, created_by: "another-user" });
+  await p.fetchPersistedVisits();
+  p.context.data = p.state.data;
+  p.context.newVisitForm = { type: "fba", subjectName: base.subjectName.toUpperCase(), observerName: base.observerName,
+    grade: base.grade, selectedDistrict: base.district, schoolName: base.schoolName };
+  p.startVisit();
+  const next = trackingHarness("fba", { visit: p.state.active });
+  assert.deepEqual(json(next.section().behaviors.map(b => b.id)), [task.id, custom.id]);
+  assert.equal(next.section().behaviors[0].measureType, "student-count");
+  assert.equal(next.section().behaviors[1].durationSec, 0);
+  next.section().onRemoveBehavior(task.id); next.render();
+  next.section().onAddBehaviorFromLibrary(library.student[0]); next.render();
+  assert.deepEqual(json(next.section().behaviors.map(b => b.id)), [custom.id, library.student[0].id]);
+});
+
+test("first FBA starts empty even with a matching name, and student-only history never supplies FBA behaviors", () => {
+  const h = trackingHarness("fba"), p = persistenceHarness(h.api);
+  const base = syntheticVisit("fba", [h.api.BEHAVIOR_LIBRARY.student[0]]);
+  p.context.newVisitForm = { type: "fba", subjectName: base.subjectName, observerName: base.observerName,
+    grade: base.grade, selectedDistrict: base.district, schoolName: base.schoolName };
+  for (const first of [true, false]) {
+    p.context.selectedFirstVisit = first;
+    p.context.data = { visits: [first ? base : { ...base, type: "student" }] };
+    p.startVisit();
+    assert.equal(p.state.active.isFirstVisit, first);
+    assert.deepEqual(json(p.state.active.behaviors), []);
+  }
+});
 
 test("FBA: three initial ABC entries, six-entry cap, and ten independent behaviors", () => {
   const h = trackingHarness("fba");

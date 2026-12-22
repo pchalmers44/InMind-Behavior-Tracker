@@ -4261,11 +4261,15 @@ function PageInner() {
     ).sort((a, b) => b.startTime - a.startTime)[0];
 
     const prevBehaviors =
-      newVisitForm.type === "fba"
+      newVisitForm.type === "fba" && selectedFirstVisit
         ? []
         : previousVisit
           ? (() => {
-            const allowedBehaviorIds = new Set(BEHAVIOR_LIBRARY[newVisitForm.type].map(b => b.id));
+            // FBA offers behaviors from both libraries, just like ActiveFbaVisit.
+            const library = newVisitForm.type === "fba"
+              ? [...BEHAVIOR_LIBRARY.student, ...BEHAVIOR_LIBRARY.classroom]
+              : BEHAVIOR_LIBRARY[newVisitForm.type];
+            const allowedBehaviorIds = new Set(library.map(b => b.id));
             const seen = new Set<string>();
             return normalizeBehaviorList(previousVisit.behaviors)
               .filter((b) => {
